@@ -339,6 +339,8 @@
     .cangling-runtime-table .runtime-reason .hint { margin-top: 3px; line-height: 1.45; overflow-wrap: anywhere; }
     .cangling-runtime-table .runtime-actions { width: 104px; text-align: right; white-space: nowrap; }
     .cangling-jar-restart { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+    .cangling-jar-mount-warning { margin-top: 8px; padding: 8px 10px; border-left: 3px solid #d99a28; background: #fff9ed; color: #805c20; font-size: 12px; line-height: 1.6; white-space: normal; overflow-wrap: anywhere; }
+    .cangling-jar-mount-warning code { font-size: inherit; word-break: break-all; }
     .cangling-jar-restart .hint { margin: 0; }
     .cangling-runtime-table .runtime-actions .btn { min-width: 88px; padding: 5px 10px; white-space: nowrap; }
     .cangling-container-table { min-width: 1380px; }
@@ -4033,10 +4035,49 @@
       });
     }
 
+    // Diagnostic candidates never grant permission to restart a deployment.
+    function canglingJarMountWarnings(name, deployments = canglingJarDeployments || []) {
+      const root = (state.canglingJarDistributionDirectory || "/opt/cangling/jars").replace(/\/+$/, "");
+      const expected = root + "/" + name;
+      const family = file => file.replace(/\.jar$/i, "").replace(/-\d+(?:\.\d+)*(?:[-.].*)?$/, "");
+      const warnings = [], seen = new Set();
+      for (const item of deployments) {
+        const pod = item.spec && item.spec.template && item.spec.template.spec || {};
+        const volumes = new Map((pod.volumes || []).map(volume => [volume.name, volume]));
+        for (const container of [...(pod.containers || []), ...(pod.initContainers || [])]) {
+          for (const mount of container.volumeMounts || []) {
+            const volume = volumes.get(mount.name);
+            const path = volume && volume.hostPath && volume.hostPath.path;
+            if (!path || mount.subPathExpr) continue;
+            const actual = path.replace(/\/+$/, "") + (mount.subPath ? "/" + mount.subPath : "");
+            const file = actual.split("/").pop();
+            if (actual === expected || !/\.jar$/i.test(file) || family(file) !== family(name)) continue;
+            const metadata = item.metadata || {};
+            const deployment = (metadata.namespace || state.canglingConfig?.namespace || "cangling") + "/" + metadata.name;
+            const key = deployment + "\n" + actual;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            warnings.push({ deployment, actual, expected, tentative: file !== name });
+          }
+        }
+      }
+      return warnings;
+    }
+
+    function canglingJarMountWarningHtml(name) {
+      if (canglingJarDeploymentError || canglingJarDeployments === null) return "";
+      const warnings = canglingJarMountWarnings(name);
+      if (!warnings.length) return "";
+      return `<div class="cangling-jar-mount-warning" role="note"><strong>检测到非标准 JAR 挂载</strong>${warnings.map(item =>
+        `<div>${esc(item.deployment)}${item.tentative ? "（同名组件候选，请核对）" : ""}<br>实际路径：<code>${esc(item.actual)}</code></div>`).join("")}
+        <div>标准路径：<code>${esc(warnings[0].expected)}</code></div>
+        <div>更新标准目录的 JAR 不会更新上述挂载。请核对部署，将挂载恢复到标准路径后重新加载列表；不会按文件名自动关联或重启这些部署。</div></div>`;
+    }
+
     function canglingJarRestartReason(name, deployments) {
       if (canglingJarDeploymentError) return "读取关联部署失败：" + canglingJarDeploymentError;
       if (canglingJarDeployments === null) return "正在读取关联部署";
-      if (!deployments.length) return "未找到关联部署";
+      if (!deployments.length) return canglingJarMountWarnings(name).length ? "检测到非标准挂载，请核对下方实际路径" : "未找到挂载标准路径的部署，请检查部署配置";
       const progress = $("#cangling-jar-prog");
       if (canglingJarJobWatch || progress && !progress.hidden && !progress.classList.contains("phase-error")) return "JAR 正在更新，请等待完成";
       for (const item of deployments) {
@@ -4110,7 +4151,7 @@
       if (!rows) return;
       const currentNames = new Set(state.canglingJars.map((file) => file.name));
       state.canglingJarSelection = new Set([...state.canglingJarSelection].filter((name) => currentNames.has(name)));
-      rows.innerHTML = state.canglingJars.length ? state.canglingJars.map((file) => `<tr><td class="select-cell"><input type="checkbox" data-cangling-jar-select-name="${esc(file.name)}" aria-label="选择 ${esc(file.name)}" ${state.canglingJarSelection.has(file.name) ? "checked" : ""} /></td><td class="path">${esc(file.name)}</td><td>${fmtBytes(file.size || 0)}</td><td>${esc(fmtDateTime(file.modifiedAt))}</td><td class="runtime-actions">${canglingJarRestartButton(file)}</td></tr>`).join("") : `<tr><td colspan="5" class="empty">目录中还没有 JAR 包</td></tr>`;
+      rows.innerHTML = state.canglingJars.length ? state.canglingJars.map((file) => `<tr><td class="select-cell"><input type="checkbox" data-cangling-jar-select-name="${esc(file.name)}" aria-label="选择 ${esc(file.name)}" ${state.canglingJarSelection.has(file.name) ? "checked" : ""} /></td><td class="path">${esc(file.name)}${canglingJarMountWarningHtml(file.name)}</td><td>${fmtBytes(file.size || 0)}</td><td>${esc(fmtDateTime(file.modifiedAt))}</td><td class="runtime-actions">${canglingJarRestartButton(file)}</td></tr>`).join("") : `<tr><td colspan="5" class="empty">目录中还没有 JAR 包</td></tr>`;
       document.querySelectorAll("[data-cangling-jar-select-name]").forEach((checkbox) => {
         checkbox.onchange = () => {
           if (checkbox.checked) state.canglingJarSelection.add(checkbox.dataset.canglingJarSelectName);

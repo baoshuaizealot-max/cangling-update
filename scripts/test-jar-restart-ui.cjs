@@ -21,7 +21,7 @@ function harness(items) {
     canglingJarDeployments: items, canglingJarDeploymentError: '', canglingJarDeploymentLoad: 0,
     canglingJarJobWatch: '', progress: { hidden: true, classList: { contains() { return false; } } }, confirm: true, fail: '',
     renderCanglingJars() {}, renderCanglingRuntime() {}, async loadCanglingRuntime() {},
-    $(selector) { return context.progress; }, esc: String,
+    $(selector) { return context.progress; }, esc: value => String(value).replace(/[&<>"\']/g, c => ({"&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "\'":"&#39;"}[c])),
     async api(url, options) {
       calls.push({ url, method: options?.method || 'GET' });
       if (!options) { if (context.readError) throw new Error('Kubernetes unavailable'); return { items }; }
@@ -58,6 +58,32 @@ function harness(items) {
   ]);
   assert.equal(h.messages.at(-1).kind, 'ok');
   assert.equal(h.context.canglingJarRestarts.size, 0);
+  const alternate = deployment('cis-server', 'releases/20261129/cis-server-1.0.0-text-limit.jar');
+  const diagnostic = harness([alternate, unrelated]);
+  const warning = diagnostic.context.canglingJarMountWarningHtml('cis-server-1.0.0.jar');
+  assert.match(warning, /检测到非标准 JAR 挂载/);
+  assert.match(warning, /custom\/cis-server/);
+  assert.match(warning, /releases\/20261129\/cis-server-1.0.0-text-limit.jar/);
+  assert.match(warning, /同名组件候选/);
+  assert.match(warning, /不会按文件名自动关联/);
+  assert.match(diagnostic.context.canglingJarRestartButton({name:'cis-server-1.0.0.jar'}), /disabled/);
+  await diagnostic.context.restartCanglingJarDeployments('cis-server-1.0.0.jar');
+  assert.equal(diagnostic.calls.filter(call => call.method === 'POST').length, 0);
+  assert.equal(diagnostic.prompts.length, 0);
+  assert.equal(diagnostic.context.canglingJarMountWarningHtml(jar), '');
+  assert.equal(h.context.canglingJarMountWarnings(jar).length, 1); // wrong root, not unmounted or other component
+  assert.match(h.context.canglingJarMountWarningHtml(jar), /elsewhere/); // also show when standard deployments exist
+  const nested = deployment('cis-server');
+  nested.spec.template.spec.volumes[0].hostPath.path = '/alternate/<unsafe>';
+  nested.spec.template.spec.containers[0].volumeMounts[0].subPath = 'cis-server-2.0.0.jar';
+  const nestedHarness = harness([nested]);
+  assert.match(nestedHarness.context.canglingJarMountWarningHtml('cis-server-1.0.0.jar'), /&lt;unsafe&gt;/);
+  nested.spec.template.spec.containers[0].volumeMounts[0].subPathExpr = '$(JAR)';
+  assert.equal(nestedHarness.context.canglingJarMountWarnings('cis-server-1.0.0.jar').length, 0);
+  const standardOnly = harness([direct, subpath]);
+  assert.equal(standardOnly.context.canglingJarMountWarningHtml(jar), '');
+  standardOnly.context.state.canglingJarDistributionDirectory = '/elsewhere';
+  assert.equal(standardOnly.context.canglingJarDeploymentsFor(jar, [wrongRoot]).length, 1);
   const stale = harness([unrelated]); stale.context.canglingJarDeployments = [direct];
   await stale.context.restartCanglingJarDeployments(jar);
   assert.equal(stale.calls.filter(call => call.method === 'POST').length, 0);
